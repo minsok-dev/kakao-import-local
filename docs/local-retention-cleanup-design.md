@@ -292,7 +292,43 @@ matched/merged에 필요한 최근 N일만 남기고 `body_raw` null 또는 행 
 3. C4는 수동 `--only=photos --apply` 검증 후 env로 활성화  
 4. C5는 tombstone(N1) 후
 
-### 5.4 frontend nightly와의 관계
+### 5.4 운영 상태 · env만으로 실삭제 전환
+
+<!-- [변경사유]: 2026-12-04 — 스케줄 등록 후 dry-run 모니터링 단계 기록 -->
+
+| 시각 | 상태 |
+|------|------|
+| **2026-12-04~** | **테스트(모니터링)**. 작업 `KakaoLocalCleanup` 매일 03:30. **실제 삭제 없음** — 리포트(로그)만 |
+
+현재 env 요지 (`kakao-import-local/.env`):
+
+```text
+KAKAO_CLEANUP_APPLY=0                 # dry-run만 → data/cleanup-last-report.json
+KAKAO_CLEANUP_ENABLE_PHOTOS=0
+KAKAO_CLEANUP_ENABLE_NON_POSTERS=0
+# DAYS_* 미설정 시 기본 14 / 30 / 60 (download / chats / runs)
+```
+
+collect `.env`의 `KAKAO_CLEANUP_APPLY`는 주석이거나 `0`이면 됨 (보조).  
+리포트 경로: `kakao-import-local/data/cleanup-last-report.json` (`apply: false`).
+
+**실삭제 전환 (스케줄러 수정 불필요 — env만):**
+
+1. Phase1: `KAKAO_CLEANUP_APPLY=1` (photos·non_posters ENABLE은 0 유지)  
+2. Phase2 photos: `KAKAO_CLEANUP_ENABLE_PHOTOS=1`  
+3. Phase2 non_posters: `KAKAO_CLEANUP_ENABLE_NON_POSTERS=1`  
+끄기: `KAKAO_CLEANUP_APPLY=0`. 다음 03:30(또는 작업 수동 실행)부터 반영.
+
+**git pull 이후 재시작?**
+
+| 대상 | 필요? |
+|------|--------|
+| Windows / 작업 스케줄러 서비스 | **불필요**. 다음 트리거가 새 `daily_local_cleanup.ps1`·코드를 읽음 |
+| 수집·카톡 PC 프로세스 | cleanup과 무관 — **재시작 불필요** |
+| env 변경 | 저장만 하면 됨. **다음 cleanup 실행**부터 적용 (스케줄러 재등록 불필요) |
+| pull 후 새 Python 모듈이 안 잡히면 | import 쪽에서 `pip install -e .` 한 번 (보통 editable이면 pull만으로 충분) |
+
+### 5.5 frontend nightly와의 관계
 
 서버 `00:40 temp_image_cleanup` 등과 **무관**.  
 로컬 PC 작업이므로 `docs/scheduler-nightly-timeline.md`에는 참고 한 줄만:

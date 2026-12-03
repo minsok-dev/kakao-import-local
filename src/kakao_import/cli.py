@@ -699,5 +699,53 @@ def hold_report_cmd(ctx: click.Context, db: Path | None) -> None:
     click.echo(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+@main.command("cleanup")
+@click.option(
+    "--apply",
+    is_flag=True,
+    default=False,
+    help="실삭제. 없으면 dry-run(삭제 없음)",
+)
+@click.option(
+    "--only",
+    default=None,
+    help="download,chats,runs,photos,non_posters (콤마). 기본 Phase1",
+)
+@click.option("--days-download", type=int, default=None)
+@click.option("--days-chats", type=int, default=None)
+@click.option("--days-runs", type=int, default=None)
+@click.option("--days-photos", type=int, default=None)
+@click.option("--days-non-posters", type=int, default=None)
+@click.pass_context
+def cleanup_cmd(
+    ctx: click.Context,
+    apply: bool,
+    only: str | None,
+    days_download: int | None,
+    days_chats: int | None,
+    days_runs: int | None,
+    days_photos: int | None,
+    days_non_posters: int | None,
+) -> None:
+    """로컬 retention cleanup (dry-run 기본). 설계: docs/local-retention-cleanup-design.md"""
+    # [변경사유]: Phase1·2 주기 정리 CLI
+    from kakao_import.cleanup import cmd_cleanup
+
+    only_parts = [only] if only else None
+    out = cmd_cleanup(
+        ctx.obj["settings"],
+        apply=apply,
+        only=only_parts,
+        days_download=days_download,
+        days_chats=days_chats,
+        days_runs=days_runs,
+        days_photos=days_photos,
+        days_non_posters=days_non_posters,
+    )
+    click.echo(json.dumps(out, ensure_ascii=False, indent=2))
+    if any("exceeds max_delete" in str(e) for e in (out.get("errors") or [])):
+        raise click.ClickException("cleanup refused: max_delete")
+
+
 if __name__ == "__main__":
     main()

@@ -269,6 +269,8 @@ Explorer 수정 시각은 다운로드 시각 → 따라잡기 기준 아님. **
 | `upload --no-dry-run` | **opt-in** (`KAKAO_COLLECT_RUN_UPLOAD=1` / `--with-upload`). deferred는 hold |
 | similar-review | **사람** (스케줄에서 UI 금지) |
 | upload (수동) | 리뷰 후 hold분 재전송, 또는 위 opt-in 자동 |
+| <!-- [변경사유]: 2026-12-04 — 로컬 원본 주기 정리 설계 링크 -->
+  local cleanup (`kakao-import cleanup`) | **별도** 일일 Task(권장 03:30). collect 체인에 넣지 않음. [local-retention-cleanup-design.md](./local-retention-cleanup-design.md) |
 
 Phase 1.5 폴더 watcher는 이후. 지금은 A 종료 시 import 호출.
 

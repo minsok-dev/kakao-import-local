@@ -63,9 +63,10 @@ PC 내보내기 txt는 방 **전체 대화**가 올 수 있다.
 
 **정책 (Phase 3a):**
 
-- 도구가 원본 TXT·이미지·SQLite를 **자동 삭제하지 않음**
+- 도구가 원본 TXT·이미지·SQLite를 **기본으로 자동 삭제하지 않음**
 - 보존 범위 = 위 로컬 DB + (서버) Import `response_json`의 인접 메시지만
-- **수동 purge** (기간·범위·감사)는 향후 백로그 — 별도 CLI/스케줄 설계 후 도입
+- <!-- [변경사유]: 2026-12-04 — 주기 정리 설계 착수. 구현 전엔 수동만 -->
+  **주기 purge** (기간·범위·감사·Windows 스케줄): 설계 [local-retention-cleanup-design.md](./local-retention-cleanup-design.md). CLI `cleanup --apply` / 스케줄 opt-in 전까지는 운영자 수동
 - 디스크 정리 시 운영자가 DB 파일/`data/` 백업·삭제를 직접 판단
 
 ## 7. 인증 (Import)
@@ -79,4 +80,4 @@ Cookie·토큰·절대경로·전체 SHA·전체 대화 본문은 **애플리케
 
 ## 8. 상태
 
-정책 초안 ✅ — 보존 기간 일수·발신자 기본 on/off·수동 purge 절차는 운영 합의 후 숫자로 고정.
+정책 초안 ✅ — 보존 기간 일수 초안·스케줄은 [local-retention-cleanup-design.md](./local-retention-cleanup-design.md) §2·§5. 발신자 기본 on/off는 운영 합의 후 숫자로 고정.

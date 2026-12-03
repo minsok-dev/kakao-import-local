@@ -692,12 +692,14 @@ def apply_candidate_classification(
         "hold_missing_file": 0,
         "hold_poster_uncertain": 0,
         "excluded_non_poster": 0,
+        "disk_purged": 0,
     }
     with connect(db_path) as conn:
         if not _candidate_tables_exist(conn):
             return out
         handled_keys: set[str] = set()
-        for group in ("ready", "empty_adjacent", "file_missing"):
+        # [변경사유]: disk_purged 는 hold_missing 으로 올리지 않음 (cleanup 의도 삭제)
+        for group in ("ready", "empty_adjacent", "disk_purged", "file_missing"):
             for entry in classified.get(group) or []:
                 candidate_key = str(entry.get("candidate_key") or "").strip()
                 if not candidate_key or candidate_key in handled_keys:
@@ -716,6 +718,24 @@ def apply_candidate_classification(
                 candidate_id = int(row["id"])
                 target_state: str | None = None
                 target_reason: str | None = None
+                if group == "disk_purged":
+                    cur = str(row["state"] or "")
+                    if cur in (
+                        "uploaded",
+                        "excluded_non_poster",
+                        "excluded_group_member",
+                        "failed_terminal",
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE upload_candidate
+                            SET state_reason = ?, updated_at = datetime('now')
+                            WHERE id = ?
+                            """,
+                            ("disk_purged", candidate_id),
+                        )
+                        out["disk_purged"] = int(out.get("disk_purged", 0)) + 1
+                    continue
                 if group == "file_missing":
                     target_state = "hold_missing_file"
                     target_reason = "file_missing"

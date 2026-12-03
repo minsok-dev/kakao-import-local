@@ -120,20 +120,50 @@ def matched_messages_nonempty(payload: dict[str, Any]) -> bool:
     return False
 
 
+def _disk_purged_rels(db_path: Path | None) -> set[str]:
+    """cleanup 으로 지운 photo_file.rel_path 집합."""
+    if db_path is None or not Path(db_path).is_file():
+        return set()
+    from kakao_import.db import connect, ensure_disk_purged_column_conn
+
+    out: set[str] = set()
+    try:
+        with connect(Path(db_path)) as conn:
+            ensure_disk_purged_column_conn(conn)
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(photo_file)").fetchall()
+            }
+            if "disk_purged_at" not in cols:
+                return out
+            for r in conn.execute(
+                "SELECT rel_path FROM photo_file WHERE disk_purged_at IS NOT NULL"
+            ):
+                rel = str(r["rel_path"] or "").replace("\\", "/")
+                if rel:
+                    out.add(rel)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("disk_purged_rels fail err=%s", exc)
+    return out
+
+
 def classify_upload_requests(
     requests: list[dict[str, Any]],
     *,
     root: Path,
+    db_path: Path | None = None,
 ) -> dict[str, Any]:
     """
     upload 전 분류 — empty_adjacent / file_missing / ready.
     [변경사유]: Phase 3.5 P2·P3 — 게이트·요약용
     [변경사유]: Phase 4.2+ — 묶음 sub_file_rels 도 파일 존재 검사
+    [변경사유]: disk_purged 는 hold_missing 이 아니라 skip 그룹
     """
     photos_root = root / "photos"
     empty_adjacent: list[dict[str, Any]] = []
     file_missing: list[dict[str, Any]] = []
+    disk_purged: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
+    purged = _disk_purged_rels(db_path)
 
     def _resolve_file(rel: str) -> Path | None:
         rel_n = str(rel or "").replace("\\", "/")
@@ -157,13 +187,19 @@ def classify_upload_requests(
             "sub_count": len(sub_rels),
         }
         if file_path is None:
-            file_missing.append(meta)
+            if rel in purged:
+                disk_purged.append(meta)
+            else:
+                file_missing.append(meta)
             continue
         missing_sub = False
         for srel in sub_rels:
             sp = _resolve_file(srel)
             if sp is None:
-                file_missing.append({**meta, "rel": srel, "bundle_main_rel": rel})
+                if srel in purged:
+                    disk_purged.append({**meta, "rel": srel, "bundle_main_rel": rel})
+                else:
+                    file_missing.append({**meta, "rel": srel, "bundle_main_rel": rel})
                 missing_sub = True
                 break
             sub_paths.append(str(sp))
@@ -190,9 +226,11 @@ def classify_upload_requests(
     return {
         "empty_adjacent": empty_adjacent,
         "file_missing": file_missing,
+        "disk_purged": disk_purged,
         "ready": ready,
         "empty_adjacent_count": len(empty_adjacent),
         "file_missing_count": len(file_missing),
+        "disk_purged_count": len(disk_purged),
         "ready_count": len(ready),
     }
 
@@ -543,7 +581,10 @@ def cmd_upload(
     )
     actionable_requests = list(candidate_sync.get("actionable_requests") or [])
 
-    classified = classify_upload_requests(actionable_requests, root=root)
+    # [변경사유]: disk_purged_at 조회 — cleanup 후 hold_missing 오인 방지
+    classified = classify_upload_requests(
+        actionable_requests, root=root, db_path=settings.db_path
+    )
     classification_state = apply_candidate_classification(
         settings.db_path,
         classified=classified,

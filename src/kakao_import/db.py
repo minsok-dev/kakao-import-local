@@ -26,6 +26,8 @@ SCHEMA_SQL_LEDGER_FP = PROJECT_ROOT / "sql" / "007_ledger_fingerprint.sql"
 SCHEMA_SQL_UPLOAD_STATE = PROJECT_ROOT / "sql" / "008_upload_candidate_state.sql"
 # [변경사유]: 캡션 SQL 풀스캔 방지 — 기존 DB에도 인덱스
 SCHEMA_SQL_CAPTION_IDX = PROJECT_ROOT / "sql" / "011_caption_query_indexes.sql"
+# [변경사유]: retention cleanup — 의도적 디스크 삭제 표시
+SCHEMA_SQL_DISK_PURGED = PROJECT_ROOT / "sql" / "013_photo_file_disk_purged.sql"
 
 
 def connect(db_path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
@@ -223,6 +225,24 @@ def init_schema(db_path: Path, *, reset: bool = False) -> None:
         _apply_similar_sha_memory(conn)
         # [변경사유]: 포스터 분류 테이블 — exact_sha_member 와 분리
         ensure_poster_schema(conn)
+        # [변경사유]: cleanup disk_purged_at (가드 ALTER)
+        ensure_disk_purged_column_conn(conn)
+        conn.commit()
+
+
+def ensure_disk_purged_column_conn(conn: sqlite3.Connection) -> None:
+    """photo_file.disk_purged_at 없으면 추가."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_file)").fetchall()}
+    if not cols or "disk_purged_at" in cols:
+        return
+    conn.execute("ALTER TABLE photo_file ADD COLUMN disk_purged_at TEXT")
+    log.info("schema add column photo_file.disk_purged_at")
+
+
+def ensure_disk_purged_column(db_path: Path) -> None:
+    """연결 열어 disk_purged_at 보장."""
+    with connect(db_path) as conn:
+        ensure_disk_purged_column_conn(conn)
         conn.commit()
 
 
@@ -588,13 +608,26 @@ def prune_missing_photo_files(
     디스크에 없는 photo_file 행 삭제 후 exact 그룹 재구성.
     [변경사유]: Phase 3.5 P3 — file_missing 잔존으로 fail 누적 방지 (마이그 없음)
     [변경사유]: FK(exact 대표 등) 선해제 후 삭제 — IntegrityError 방지
+    [변경사유]: disk_purged_at 있으면 의도적 cleanup — 행 유지
     """
-    rows = conn.execute("SELECT id, rel_path FROM photo_file").fetchall()
+    ensure_disk_purged_column_conn(conn)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_file)").fetchall()}
+    has_purged = "disk_purged_at" in cols
+    if has_purged:
+        rows = conn.execute(
+            "SELECT id, rel_path, disk_purged_at FROM photo_file"
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT id, rel_path FROM photo_file").fetchall()
     pruned = 0
+    skipped_purged = 0
     for r in rows:
         rel = str(r["rel_path"] or "").replace("\\", "/")
         path = root / rel
         if path.is_file():
+            continue
+        if has_purged and r["disk_purged_at"]:
+            skipped_purged += 1
             continue
         pid = int(r["id"])
         log.warning("prune file_missing photo_id=%s rel=%s", pid, rel)
@@ -604,7 +637,7 @@ def prune_missing_photo_files(
     exact: dict[str, int] = {"exact_groups": 0, "excluded_from_upload": 0}
     if pruned > 0:
         exact = rebuild_exact_groups(conn)
-    return {"pruned": pruned, **exact}
+    return {"pruned": pruned, "skipped_disk_purged": skipped_purged, **exact}
 
 
 def clear_batch_match_data(conn: sqlite3.Connection, batch_id: int) -> None:

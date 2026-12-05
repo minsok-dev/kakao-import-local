@@ -277,11 +277,23 @@ def list_classify_rows(
 
 
 # [변경사유]: prune 후 photo_id SET NULL 된 고아 판정이 리뷰 목록에 남아 "이미지 없음"으로 쌓임
-_ORPHAN_CLASSIFY_SQL = """
-    photo_id IS NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM photo_file pf
-      WHERE lower(pf.sha256) = lower(poster_classify.sha256)
+# [변경사유]: lower() 양쪽에 걸면 idx_photo_sha 를 못 써서 /api/items 가 수십 초 걸림 → 저장 형식(소문자 hex) 그대로 조인
+_ORPHAN_COUNT_SQL = """
+    SELECT COUNT(*) AS n
+    FROM poster_classify pc
+    LEFT JOIN photo_file pf ON pf.sha256 = pc.sha256
+    WHERE pc.photo_id IS NULL
+      AND pf.id IS NULL
+"""
+
+_ORPHAN_DELETE_SQL = """
+    DELETE FROM poster_classify
+    WHERE id IN (
+      SELECT pc.id
+      FROM poster_classify pc
+      LEFT JOIN photo_file pf ON pf.sha256 = pc.sha256
+      WHERE pc.photo_id IS NULL
+        AND pf.id IS NULL
     )
 """
 
@@ -290,9 +302,7 @@ def count_orphan_classify_rows(conn: sqlite3.Connection) -> int:
     """photo_file 이 없는 poster_classify 고아 건수."""
     if not poster_tables_exist(conn):
         return 0
-    row = conn.execute(
-        f"SELECT COUNT(*) AS n FROM poster_classify WHERE {_ORPHAN_CLASSIFY_SQL}"
-    ).fetchone()
+    row = conn.execute(_ORPHAN_COUNT_SQL).fetchone()
     return int(row["n"] or 0) if row else 0
 
 
@@ -304,7 +314,7 @@ def purge_orphan_classify_rows(conn: sqlite3.Connection) -> dict[str, int]:
     if not poster_tables_exist(conn):
         return {"deleted": 0}
     before = count_orphan_classify_rows(conn)
-    conn.execute(f"DELETE FROM poster_classify WHERE {_ORPHAN_CLASSIFY_SQL}")
+    conn.execute(_ORPHAN_DELETE_SQL)
     deleted = before
     log.info("poster-classify purge orphans deleted=%s", deleted)
     return {"deleted": deleted}

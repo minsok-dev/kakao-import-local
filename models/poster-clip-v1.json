@@ -1,0 +1,20 @@
+{
+  "version": "poster-clip-v1",
+  "clip_model": "ViT-B-32/laion2b_s34b_b79k",
+  "exclude_threshold": 0.7657299041748047,
+  "poster_threshold": 0.8657299041748047,
+  "created_at": "2026-08-18T15:29:04+09:00",
+  "train_n": 342,
+  "test_n": 84,
+  "poster_n": 295,
+  "non_poster_n": 131,
+  "test_poster_n": 21,
+  "test_non_poster_n": 63,
+  "false_exclude": 0,
+  "test_non_poster_caught": 63,
+  "threshold_meta": {
+    "test_poster_n": 21,
+    "min_test_poster_score": 0.7657299041748047
+  },
+  "source": "model"
+}

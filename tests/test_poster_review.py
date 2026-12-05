@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from http.client import HTTPConnection
@@ -15,7 +16,11 @@ from time import sleep
 from kakao_import.config import Settings
 from kakao_import.db import connect, init_schema
 from kakao_import.poster_review import _page_html, create_handler
-from kakao_import.poster_schema import ensure_poster_schema
+from kakao_import.poster_schema import (
+    count_orphan_classify_rows,
+    ensure_poster_schema,
+    purge_orphan_classify_rows,
+)
 
 
 def _settings(tmp: Path, root: Path) -> Settings:
@@ -42,6 +47,11 @@ def test_page_html_mentions_human_label() -> None:
     assert "PAGE_SIZE = 20" in html
     assert "if (out.ok) await load()" not in html
     assert 'src = "/photo/" + pid' in html
+    # [변경사유]: 고아 삭제·리뷰→엔진 반영 버튼
+    assert 'id="btn-purge-orphans"' in html
+    assert 'id="btn-retrain"' in html
+    assert "/api/purge-orphans" in html
+    assert "/api/retrain-from-review" in html
 
 
 def test_review_api_items_and_label(tmp_path: Path) -> None:
@@ -239,6 +249,173 @@ def test_review_api_paginates_twenty(tmp_path: Path) -> None:
         assert len(second["items"]) == 1
         assert second["has_more"] is False
         assert second["summary"]["total"] == 21
+    finally:
+        server.shutdown()
+        close_fn = getattr(handler, "close_resources", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def test_purge_orphan_classify_keeps_sha_still_on_disk(tmp_path: Path) -> None:
+    """photo_id 가 NULL 이어도 같은 sha 파일이 있으면 고아로 보지 않는다."""
+    root = tmp_path / "raw"
+    photos = root / "room_a" / "photos"
+    photos.mkdir(parents=True)
+    settings = _settings(tmp_path, root)
+    init_schema(settings.db_path)
+    alive_sha = "d" * 64
+    orphan_sha = "e" * 64
+    with connect(settings.db_path) as conn:
+        ensure_poster_schema(conn)
+        pid = conn.execute(
+            "INSERT INTO photo_file (rel_path,file_name,name_parse_ok,sha256) VALUES (?,?,1,?)",
+            ("room_a/photos/alive.jpg", "alive.jpg", alive_sha),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO poster_classify (
+              room_id, photo_id, sha256, rel_path, file_name, status, source
+            ) VALUES (?, NULL, ?, ?, ?, 'uncertain', 'model')
+            """,
+            ("room_a", alive_sha, "room_a/photos/alive.jpg", "alive.jpg"),
+        )
+        conn.execute(
+            """
+            INSERT INTO poster_classify (
+              room_id, photo_id, sha256, rel_path, file_name, status, source
+            ) VALUES (?, NULL, ?, ?, ?, 'uncertain', 'model')
+            """,
+            ("room_b", orphan_sha, "room_b/photos/gone.jpg", "gone.jpg"),
+        )
+        conn.commit()
+        assert count_orphan_classify_rows(conn) == 1
+        out = purge_orphan_classify_rows(conn)
+        conn.commit()
+        assert out["deleted"] == 1
+        left = conn.execute("SELECT room_id, sha256 FROM poster_classify").fetchall()
+        assert len(left) == 1
+        assert left[0]["sha256"] == alive_sha
+        # photo_id 연결이 있는 정상 행도 유지
+        conn.execute(
+            """
+            INSERT INTO poster_classify (
+              room_id, photo_id, sha256, rel_path, file_name, status, source
+            ) VALUES (?, ?, ?, ?, ?, 'poster', 'model')
+            """,
+            ("room_a", pid, "f" * 64, "room_a/photos/other.jpg", "other.jpg"),
+        )
+        conn.commit()
+        assert purge_orphan_classify_rows(conn)["deleted"] == 0
+
+
+def test_review_api_purge_orphans(tmp_path: Path) -> None:
+    """POST /api/purge-orphans 가 고아만 지우고 orphan_count 를 갱신한다."""
+    root = tmp_path / "raw"
+    root.mkdir()
+    settings = _settings(tmp_path, root)
+    init_schema(settings.db_path)
+    with connect(settings.db_path) as conn:
+        ensure_poster_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO poster_classify (
+              room_id, photo_id, sha256, rel_path, file_name, status, source
+            ) VALUES (?, NULL, ?, ?, ?, 'uncertain', 'model')
+            """,
+            ("gone_room", "a" * 64, "gone_room/photos/x.jpg", "x.jpg"),
+        )
+        conn.commit()
+
+    handler = create_handler(settings, root)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    t = Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    sleep(0.05)
+    try:
+        conn_h = HTTPConnection("127.0.0.1", port, timeout=8)
+        conn_h.request("GET", "/api/items?status=uncertain")
+        before = json.loads(conn_h.getresponse().read().decode("utf-8"))
+        assert before["orphan_count"] == 1
+        assert before["summary"]["uncertain"] == 1
+        conn_h.request(
+            "POST",
+            "/api/purge-orphans",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        purged = json.loads(conn_h.getresponse().read().decode("utf-8"))
+        assert purged["ok"] is True
+        assert purged["deleted"] == 1
+        assert purged["orphan_count"] == 0
+        conn_h.request("GET", "/api/items")
+        after = json.loads(conn_h.getresponse().read().decode("utf-8"))
+        assert after["summary"]["total"] == 0
+        assert after["orphan_count"] == 0
+    finally:
+        server.shutdown()
+        close_fn = getattr(handler, "close_resources", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def test_review_api_retrain_starts_background(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /api/retrain-from-review 는 백그라운드로 돌고 status 로 결과를 본다."""
+    root = tmp_path / "raw"
+    root.mkdir()
+    settings = _settings(tmp_path, root)
+    init_schema(settings.db_path)
+    with connect(settings.db_path) as conn:
+        ensure_poster_schema(conn)
+        conn.commit()
+
+    called: dict[str, Any] = {}
+
+    def fake_retrain(settings_arg, *, activate=False, activate_force=False):
+        called["activate"] = activate
+        called["activate_force"] = activate_force
+        sleep(0.15)
+        return {
+            "ok": True,
+            "sync": {"copied": 2, "skipped": 1, "missing": 0},
+            "train": {"ok": True, "version": "poster-clip-test"},
+        }
+
+    monkeypatch.setattr(
+        "kakao_import.poster_dataset_sync.cmd_poster_retrain_from_review",
+        fake_retrain,
+    )
+
+    handler = create_handler(settings, root)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    t = Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    sleep(0.05)
+    try:
+        conn_h = HTTPConnection("127.0.0.1", port, timeout=8)
+        body = json.dumps({"activate": True, "activate_force": False}).encode("utf-8")
+        conn_h.request(
+            "POST",
+            "/api/retrain-from-review",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        started = json.loads(conn_h.getresponse().read().decode("utf-8"))
+        assert started["ok"] is True
+        assert started["state"] == "running"
+        done = None
+        for _ in range(40):
+            sleep(0.05)
+            conn_h.request("GET", "/api/retrain-status")
+            done = json.loads(conn_h.getresponse().read().decode("utf-8"))
+            if done.get("state") in ("done", "error"):
+                break
+        assert done is not None
+        assert done["state"] == "done"
+        assert done["result"]["train"]["version"] == "poster-clip-test"
+        assert called["activate"] is True
+        assert called["activate_force"] is False
     finally:
         server.shutdown()
         close_fn = getattr(handler, "close_resources", None)

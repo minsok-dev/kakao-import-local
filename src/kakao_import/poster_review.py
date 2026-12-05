@@ -8,6 +8,7 @@ import mimetypes
 import sqlite3
 import threading
 import webbrowser
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,10 @@ from kakao_import.db import connect
 from kakao_import.logging_util import get_logger
 from kakao_import.poster_label import cmd_poster_label
 from kakao_import.poster_schema import (
+    count_orphan_classify_rows,
     ensure_poster_schema,
     list_classify_rows,
+    purge_orphan_classify_rows,
     summarize_classify_rows,
 )
 from kakao_import.similar_detect import resolve_photo_path
@@ -71,7 +74,7 @@ def _page_html() -> str:
   h1 { margin: 0; font-size: 1.2rem; letter-spacing: -0.02em; }
   .sub { margin: 0.35rem 0 0; color: var(--muted); font-size: 0.9rem; }
   main { padding: 1rem 1.5rem 3rem; max-width: 1240px; margin: 0 auto; }
-  .toolbar, .filters, .summary {
+  .toolbar, .filters, .summary, .ops {
     display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.8rem;
   }
   button, select, input {
@@ -81,6 +84,9 @@ def _page_html() -> str:
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.warn { background: #8a4b12; color: #fff; border-color: #8a4b12; }
+  button.danger { background: #8b2f2f; color: #fff; border-color: #8b2f2f; }
+  button:disabled { opacity: 0.55; cursor: wait; }
   button.active { outline: 2px solid var(--accent); }
   .note {
     margin-top: 0.75rem; padding: 0.65rem 0.8rem; background: #fff8e8;
@@ -146,8 +152,15 @@ def _page_html() -> str:
     <input id="room-filter" type="text" placeholder="room_id 필터 (예: info_latin_korea)"/>
     <button type="button" id="btn-apply">필터 적용</button>
   </div>
+  <!-- [변경사유]: 고아 판정 정리 + human 라벨을 dataset/학습에 반영 (기존 CLI 수동 대체) -->
+  <div class="ops">
+    <button type="button" id="btn-purge-orphans" class="danger">이미지 없는 고아 삭제</button>
+    <button type="button" id="btn-retrain" class="warn">리뷰→엔진 반영 (학습)</button>
+    <label><input type="checkbox" id="retrain-activate"/> 학습 후 활성 모델 교체(게이트)</label>
+  </div>
   <div class="summary" id="summary"></div>
-  <div class="note">`poster`·`uncertain` 은 업로드 후보를 유지하고, `non_poster` 만 업로드 제외됩니다. 사람 판정(`human`)은 모델보다 우선합니다.</div>
+  <div class="status-line" id="ops-status"></div>
+  <div class="note">`poster`·`uncertain` 은 업로드 후보를 유지하고, `non_poster` 만 업로드 제외됩니다. 사람 판정(`human`)은 모델보다 우선합니다. 고아 삭제는 파일이 없는 판정 기록만 지웁니다. 엔진 반영은 human `poster`/`non_poster` → dataset 복사 + 재학습입니다.</div>
 </header>
 <main>
   <div id="list" class="empty">불러오는 중…</div>
@@ -171,6 +184,8 @@ let pageOffset = 0;
 let hasMore = false;
 let loadingPage = false;
 let listBound = false;
+let orphanCount = 0;
+let retrainPollTimer = null;
 
 function esc(v) {
   return String(v ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
@@ -224,11 +239,13 @@ async function load(opts) {
     const payload = await res.json();
     const items = payload.items || [];
     lastSummary = payload.summary || {};
+    orphanCount = Number(payload.orphan_count || 0);
     hasMore = !!payload.has_more;
     if (append) itemsCache = itemsCache.concat(items);
     else itemsCache = items;
     pageOffset = itemsCache.length;
     renderSummary(lastSummary);
+    updateOrphanButton();
     if (append) appendCards(items);
     else renderList(itemsCache);
   } finally {
@@ -245,8 +262,115 @@ function renderSummary(summary) {
     `<span class="pill ${clsStatus("uncertain")}">uncertain ${Number(summary.uncertain || 0)}건</span>`,
     `<span class="pill ${clsStatus("non_poster")}">non_poster ${Number(summary.non_poster || 0)}건</span>`,
     `<span class="pill">제외 ${Number(summary.excluded || 0)}건</span>`,
-    `<span class="pill">human ${Number(summary.human || 0)}건</span>`
+    `<span class="pill">human ${Number(summary.human || 0)}건</span>`,
+    `<span class="pill">고아 ${orphanCount}건</span>`
   ].join("");
+}
+
+function updateOrphanButton() {
+  const btn = document.getElementById("btn-purge-orphans");
+  if (!btn) return;
+  btn.textContent = orphanCount > 0
+    ? `이미지 없는 고아 삭제 (${orphanCount})`
+    : "이미지 없는 고아 삭제";
+  btn.disabled = orphanCount <= 0;
+}
+
+function setOpsStatus(msg) {
+  const el = document.getElementById("ops-status");
+  if (el) el.textContent = msg || "";
+}
+
+async function purgeOrphans() {
+  if (orphanCount <= 0) return;
+  if (!confirm("파일이 없는 고아 판정 " + orphanCount + "건을 삭제할까요?\\n(같은 SHA 파일이 다시 오면 모델이 새로 분류합니다)")) return;
+  const btn = document.getElementById("btn-purge-orphans");
+  if (btn) btn.disabled = true;
+  setOpsStatus("고아 삭제 중…");
+  try {
+    const res = await fetch("/api/purge-orphans", { method: "POST", headers: {"Content-Type":"application/json"}, body: "{}" });
+    const out = await res.json();
+    if (!out.ok) {
+      setOpsStatus("고아 삭제 오류: " + (out.error || "failed"));
+      return;
+    }
+    setOpsStatus("고아 " + Number(out.deleted || 0) + "건 삭제됨");
+    await load();
+  } catch (err) {
+    setOpsStatus("고아 삭제 오류: " + err);
+  } finally {
+    updateOrphanButton();
+  }
+}
+
+function formatRetrainResult(out) {
+  const sync = out.sync || {};
+  const train = out.train || {};
+  const act = out.activate || null;
+  const parts = [
+    "sync 복사 " + Number(sync.copied || 0),
+    "스킵 " + Number(sync.skipped || 0),
+    "누락 " + Number(sync.missing || 0),
+    "학습 " + (train.version || (out.ok ? "ok" : "fail"))
+  ];
+  if (act) parts.push("activate " + (act.ok ? "ok" : (act.error || "fail")));
+  if (out.error) parts.push("오류: " + out.error);
+  return parts.join(" · ");
+}
+
+async function pollRetrainStatus() {
+  try {
+    const res = await fetch("/api/retrain-status");
+    const out = await res.json();
+    const state = String(out.state || "idle");
+    const btn = document.getElementById("btn-retrain");
+    if (state === "running") {
+      setOpsStatus("엔진 반영 진행 중… (학습은 수 분 걸릴 수 있습니다)");
+      if (btn) btn.disabled = true;
+      return;
+    }
+    if (retrainPollTimer) {
+      clearInterval(retrainPollTimer);
+      retrainPollTimer = null;
+    }
+    if (btn) btn.disabled = false;
+    if (state === "done" || state === "error") {
+      setOpsStatus(formatRetrainResult(out.result || out));
+      await load();
+    }
+  } catch (err) {
+    setOpsStatus("상태 조회 오류: " + err);
+  }
+}
+
+async function startRetrain() {
+  const activate = document.getElementById("retrain-activate").checked;
+  const msg = activate
+    ? "human 라벨을 dataset에 복사하고 재학습한 뒤, 게이트 통과 시 활성 모델을 교체합니다. 진행할까요?"
+    : "human 라벨을 dataset에 복사하고 재학습합니다(활성 모델은 바꾸지 않음). 진행할까요?";
+  if (!confirm(msg)) return;
+  const btn = document.getElementById("btn-retrain");
+  if (btn) btn.disabled = true;
+  setOpsStatus("엔진 반영 시작…");
+  try {
+    const res = await fetch("/api/retrain-from-review", {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ activate: activate, activate_force: false })
+    });
+    const out = await res.json();
+    if (!out.ok && out.state !== "running") {
+      setOpsStatus("엔진 반영 오류: " + (out.error || "failed"));
+      if (btn) btn.disabled = false;
+      return;
+    }
+    if (retrainPollTimer) clearInterval(retrainPollTimer);
+    retrainPollTimer = setInterval(() => { pollRetrainStatus(); }, 2000);
+    await pollRetrainStatus();
+  } catch (err) {
+    setOpsStatus("엔진 반영 오류: " + err);
+    if (btn) btn.disabled = false;
+  }
 }
 
 function renderList(items) {
@@ -398,6 +522,12 @@ function bindListOnce() {
 document.getElementById("btn-reload").addEventListener("click", () => load());
 document.getElementById("btn-apply").addEventListener("click", () => load());
 document.getElementById("excluded-only").addEventListener("change", () => load());
+document.getElementById("btn-purge-orphans").addEventListener("click", () => {
+  purgeOrphans().catch(err => setOpsStatus("고아 삭제 오류: " + err));
+});
+document.getElementById("btn-retrain").addEventListener("click", () => {
+  startRetrain().catch(err => setOpsStatus("엔진 반영 오류: " + err));
+});
 document.getElementById("lb-close").addEventListener("click", closeLightbox);
 document.getElementById("lightbox").addEventListener("click", (e) => {
   if (e.target.id === "lightbox") closeLightbox();
@@ -476,6 +606,15 @@ def create_handler(settings: Settings, root: Path):
     thumb_root = Path(root) / THUMB_DIR_NAME
     # [변경사유]: 요청마다 sqlite connect 하지 않고 리뷰 서버 수명 동안 연결 1개
     review_conn = connect(settings.db_path, check_same_thread=False)
+    # [변경사유]: 학습은 수분 걸릴 수 있어 HTTP 블로킹 대신 백그라운드 + 상태 조회
+    retrain_job: dict[str, Any] = {
+        "state": "idle",
+        "result": None,
+        "error": None,
+        "started_at": None,
+        "finished_at": None,
+    }
+    retrain_lock = threading.Lock()
 
     def close_resources() -> None:
         try:
@@ -489,6 +628,63 @@ def create_handler(settings: Settings, root: Path):
         ensure_poster_schema(review_conn)
         review_conn.commit()
         schema_ready["ok"] = True
+
+    def start_retrain_job(*, activate: bool, activate_force: bool) -> dict[str, Any]:
+        """이미 돌고 있으면 running 응답. 아니면 백그라운드 시작."""
+        with retrain_lock:
+            if retrain_job["state"] == "running":
+                return {"ok": True, "state": "running", "error": "already running"}
+            retrain_job["state"] = "running"
+            retrain_job["result"] = None
+            retrain_job["error"] = None
+            retrain_job["started_at"] = datetime.now().isoformat(timespec="seconds")
+            retrain_job["finished_at"] = None
+
+        def _run() -> None:
+            from kakao_import.poster_dataset_sync import cmd_poster_retrain_from_review
+
+            try:
+                # [변경사유]: 학습 중 review_conn 잠금을 잡지 않음 — sync/train 이 자체 연결을 연다
+                out = cmd_poster_retrain_from_review(
+                    settings,
+                    activate=activate,
+                    activate_force=activate_force,
+                )
+                with retrain_lock:
+                    retrain_job["result"] = out
+                    retrain_job["error"] = out.get("error")
+                    retrain_job["state"] = "done" if out.get("ok") else "error"
+                    retrain_job["finished_at"] = datetime.now().isoformat(
+                        timespec="seconds"
+                    )
+                log.info(
+                    "poster-review retrain finished ok=%s version=%s",
+                    out.get("ok"),
+                    (out.get("train") or {}).get("version"),
+                )
+            except Exception as exc:  # noqa: BLE001 — UI에 그대로 보여 준다
+                log.exception("poster-review retrain failed")
+                with retrain_lock:
+                    retrain_job["result"] = {"ok": False, "error": str(exc)}
+                    retrain_job["error"] = str(exc)
+                    retrain_job["state"] = "error"
+                    retrain_job["finished_at"] = datetime.now().isoformat(
+                        timespec="seconds"
+                    )
+
+        threading.Thread(target=_run, name="poster-retrain", daemon=True).start()
+        return {"ok": True, "state": "running"}
+
+    def retrain_status_payload() -> dict[str, Any]:
+        with retrain_lock:
+            return {
+                "ok": True,
+                "state": retrain_job["state"],
+                "result": retrain_job["result"],
+                "error": retrain_job["error"],
+                "started_at": retrain_job["started_at"],
+                "finished_at": retrain_job["finished_at"],
+            }
 
     def resolve_photo_file(pid: int) -> Path | None:
         """photo_id 경로. 전체 photo_file 스캔 없이 한 건만 조회한다."""
@@ -610,6 +806,7 @@ def create_handler(settings: Settings, root: Path):
                         limit=limit,
                         offset=offset,
                     )
+                    orphan_count = count_orphan_classify_rows(review_conn)
                 has_more = offset + len(items) < int(summary.get("total") or 0)
                 self._json(
                     200,
@@ -617,11 +814,15 @@ def create_handler(settings: Settings, root: Path):
                         "ok": True,
                         "items": items,
                         "summary": summary,
+                        "orphan_count": orphan_count,
                         "limit": limit,
                         "offset": offset,
                         "has_more": has_more,
                     },
                 )
+                return
+            if path == "/api/retrain-status":
+                self._json(200, retrain_status_payload())
                 return
             if path.startswith("/photo/") or path.startswith("/thumb/"):
                 try:
@@ -647,17 +848,56 @@ def create_handler(settings: Settings, root: Path):
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path != "/api/label":
-                self._json(404, {"ok": False, "error": "not found"})
-                return
+            path = parsed.path
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
             try:
-                payload = json.loads(raw.decode("utf-8"))
+                payload = json.loads(raw.decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                self._json(400, {"ok": False, "error": f"bad payload: {exc}"})
+                return
+
+            # [변경사유]: photo_file 없는 고아 판정만 일괄 삭제
+            if path == "/api/purge-orphans":
+                try:
+                    with db_lock:
+                        ensure_schema_once()
+                        out = purge_orphan_classify_rows(review_conn)
+                        review_conn.commit()
+                        left = count_orphan_classify_rows(review_conn)
+                    self._json(
+                        200,
+                        {
+                            "ok": True,
+                            "deleted": int(out.get("deleted") or 0),
+                            "orphan_count": left,
+                        },
+                    )
+                except sqlite3.OperationalError as exc:
+                    log.error("poster-review purge orphans sqlite error err=%s", exc)
+                    self._json(503, {"ok": False, "error": str(exc)})
+                return
+
+            # [변경사유]: CLI poster-retrain-from-review 를 UI에서 실행
+            if path == "/api/retrain-from-review":
+                activate = bool(payload.get("activate"))
+                activate_force = bool(payload.get("activate_force"))
+                out = start_retrain_job(
+                    activate=activate, activate_force=activate_force
+                )
+                self._json(200, out)
+                return
+
+            if path != "/api/label":
+                self._json(404, {"ok": False, "error": "not found"})
+                return
+            try:
                 room_id = str(payload["room_id"])
                 sha256 = str(payload["sha256"])
                 status = str(payload["status"])
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            except (KeyError, TypeError, ValueError) as exc:
                 self._json(400, {"ok": False, "error": f"bad payload: {exc}"})
                 return
             # [변경사유]: 잠금이 나도 500 트레이스백 대신 JSON 을 돌려 "저장 중"에 남지 않게 한다

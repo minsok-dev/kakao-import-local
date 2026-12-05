@@ -274,3 +274,37 @@ def list_classify_rows(
     )
     rows = conn.execute(sql, tuple(params)).fetchall()
     return [dict(r) for r in rows]
+
+
+# [변경사유]: prune 후 photo_id SET NULL 된 고아 판정이 리뷰 목록에 남아 "이미지 없음"으로 쌓임
+_ORPHAN_CLASSIFY_SQL = """
+    photo_id IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM photo_file pf
+      WHERE lower(pf.sha256) = lower(poster_classify.sha256)
+    )
+"""
+
+
+def count_orphan_classify_rows(conn: sqlite3.Connection) -> int:
+    """photo_file 이 없는 poster_classify 고아 건수."""
+    if not poster_tables_exist(conn):
+        return 0
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM poster_classify WHERE {_ORPHAN_CLASSIFY_SQL}"
+    ).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def purge_orphan_classify_rows(conn: sqlite3.Connection) -> dict[str, int]:
+    """파일·photo_file 이 없는 고아 판정만 삭제. 같은 sha 파일이 있으면 유지.
+
+    [변경사유]: 사람 non_poster 로 찍지 않고 목록만 정리. 재수집 시 모델이 다시 판정한다.
+    """
+    if not poster_tables_exist(conn):
+        return {"deleted": 0}
+    before = count_orphan_classify_rows(conn)
+    conn.execute(f"DELETE FROM poster_classify WHERE {_ORPHAN_CLASSIFY_SQL}")
+    deleted = before
+    log.info("poster-classify purge orphans deleted=%s", deleted)
+    return {"deleted": deleted}

@@ -1060,6 +1060,42 @@ def rebuild_similar_groups(
 
 
 
+def _all_excluded_non_poster_group_ids(
+    conn: sqlite3.Connection, *, workspace_key: str
+) -> set[int]:
+    """멤버 전원이 poster excluded(non_poster)인 그룹 id.
+
+    [변경사유]: poster-review 후 similar-review 에 잡사진만 남은 카드가 보이지 않게.
+    detect 정리와 별개 — 목록만 숨기고 DB 행은 다음 similar-detect 가 지운다.
+    photo_id 조인만 사용 (sha lower 풀스캔 금지).
+    """
+    # poster_classify 테이블이 없으면 숨길 것 없음
+    has = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='poster_classify'"
+    ).fetchone()
+    if not has:
+        return set()
+    rows = conn.execute(
+        """
+        SELECT m.group_id AS gid,
+               COUNT(DISTINCT m.photo_id) AS n_mem,
+               COUNT(
+                 DISTINCT CASE
+                   WHEN IFNULL(pc.excluded_from_upload, 0) = 1 THEN m.photo_id
+                 END
+               ) AS n_ex
+        FROM similar_image_member m
+        JOIN similar_image_group g ON g.id = m.group_id
+        LEFT JOIN poster_classify pc ON pc.photo_id = m.photo_id
+        WHERE g.workspace_key = ?
+        GROUP BY m.group_id
+        HAVING n_mem > 0 AND n_mem = n_ex
+        """,
+        (workspace_key,),
+    ).fetchall()
+    return {int(r["gid"]) for r in rows}
+
+
 def list_similar_groups(conn: sqlite3.Connection, *, workspace_key: str = "current") -> list[dict[str, Any]]:
     """그룹 요약 (로그/CLI). partial 시 subgroups 포함."""
     # [변경사유]: review_hint 가 없는 기존 DB 만 보강. 매 조회마다 쓰지 않음
@@ -1068,6 +1104,13 @@ def list_similar_groups(conn: sqlite3.Connection, *, workspace_key: str = "curre
     }
     if cols and "review_hint" not in cols:
         _apply_similar_sha_memory(conn)
+    hidden = _all_excluded_non_poster_group_ids(conn, workspace_key=workspace_key)
+    if hidden:
+        log.info(
+            "similar-list hide all-non_poster groups=%s workspace=%s",
+            len(hidden),
+            workspace_key,
+        )
     groups = conn.execute(
         """
         SELECT id, group_key, decision, representative_photo_id, member_count,
@@ -1080,6 +1123,10 @@ def list_similar_groups(conn: sqlite3.Connection, *, workspace_key: str = "curre
     ).fetchall()
     out: list[dict[str, Any]] = []
     for g in groups:
+        gid = int(g["id"])
+        # [변경사유]: 전원 non_poster(업로드 제외) 그룹은 리뷰 목록에서만 제외
+        if gid in hidden:
+            continue
         members = conn.execute(
             """
             SELECT m.photo_id, m.is_representative, m.subgroup_key, m.is_subgroup_rep,
@@ -1089,7 +1136,7 @@ def list_similar_groups(conn: sqlite3.Connection, *, workspace_key: str = "curre
             WHERE m.group_id = ?
             ORDER BY m.photo_id
             """,
-            (int(g["id"]),),
+            (gid,),
         ).fetchall()
         decision = str(g["decision"])
         member_list = [
@@ -1104,7 +1151,7 @@ def list_similar_groups(conn: sqlite3.Connection, *, workspace_key: str = "curre
             for m in members
         ]
         item: dict[str, Any] = {
-            "group_id": int(g["id"]),
+            "group_id": gid,
             "group_key": g["group_key"],
             "decision": decision,
             "upload_policy": upload_policy_for_decision(decision),

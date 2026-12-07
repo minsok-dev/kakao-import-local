@@ -740,3 +740,52 @@ def test_new_similar_hides_unrelated_different_content(tmp_path: Path) -> None:
         assert ids[1] not in shown
         conn.commit()
 
+
+def test_list_hides_groups_where_all_members_non_poster(tmp_path: Path) -> None:
+    """멤버 전원이 poster excluded 이면 similar-review 목록에서만 숨긴다(행은 유지)."""
+    from kakao_import.poster_schema import ensure_poster_schema
+
+    db = tmp_path / "hide-np.db"
+    init_schema(db)
+    with connect(db) as conn:
+        ensure_similar_schema(conn)
+        ensure_poster_schema(conn)
+        p1 = _insert_photo(conn, rel="room/photos/a.jpg", sha="a" * 64)
+        p2 = _insert_photo(conn, rel="room/photos/b.jpg", sha="b" * 64)
+        p3 = _insert_photo(conn, rel="room/photos/c.jpg", sha="c" * 64)
+        p4 = _insert_photo(conn, rel="room/photos/d.jpg", sha="d" * 64)
+        _insert_sig(conn, p1, "0000000000000000", "0000000000000000", "a" * 64)
+        _insert_sig(conn, p2, "0000000000000001", "0000000000000000", "b" * 64)
+        _insert_sig(conn, p3, "0000000000000010", "0000000000000000", "c" * 64)
+        _insert_sig(conn, p4, "0000000000000011", "0000000000000000", "d" * 64)
+        rebuild_similar_groups(conn, max_distance=10)
+        groups = list_similar_groups(conn)
+        assert len(groups) >= 1
+        # 한 그룹 멤버 전원 non_poster 로 표시
+        g0 = groups[0]
+        for m in g0["members"]:
+            pid = int(m["photo_id"])
+            sha = conn.execute(
+                "SELECT sha256 FROM photo_file WHERE id=?", (pid,)
+            ).fetchone()["sha256"]
+            conn.execute(
+                """
+                INSERT INTO poster_classify (
+                  room_id, photo_id, sha256, rel_path, file_name,
+                  status, source, excluded_from_upload
+                ) VALUES ('room', ?, ?, 'room/photos/x.jpg', 'x.jpg',
+                          'non_poster', 'human', 1)
+                """,
+                (pid, sha),
+            )
+        # 다른 그룹(또는 남은 멤버)이 있으면 유지 — 전원 제외된 g0 만 숨김
+        hidden_id = int(g0["group_id"])
+        still = {int(g["group_id"]) for g in list_similar_groups(conn)}
+        assert hidden_id not in still
+        # DB 행은 남아 있음 (detect 정리 대상)
+        row = conn.execute(
+            "SELECT id FROM similar_image_group WHERE id=?", (hidden_id,)
+        ).fetchone()
+        assert row is not None
+        conn.commit()
+

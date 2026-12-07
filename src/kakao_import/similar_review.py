@@ -175,7 +175,7 @@ def _page_html() -> str:
     </select>
     <button type="button" id="btn-apply" class="primary">필터 적용</button>
   </div>
-  <div class="note">기본 필터=보류. 이미 정한 포스터는 다시 열지 않고, 새로 붙은 사진과 기존 대표만 표시합니다.</div>
+  <div class="note">기본 필터=보류. 이미 정한 포스터는 다시 열지 않고, 새로 붙은 사진과 기존 대표만 표시합니다. 멤버가 모두 non_poster(업로드 제외)인 그룹은 목록에서 숨깁니다(다음 similar-detect 때 DB 정리).</div>
 </header>
 <main>
   <div id="list" class="empty">불러오는 중…</div>

@@ -49,12 +49,79 @@
 
 | 번호 | 동작 |
 |------|------|
-| 1 비포스터 | 카카오와 같은 포스터 모델. 작은 스티커는 모델 없이 `non_poster`. 글의 사진이 전부 비포스터면 raw만 남기고 OCR을 만들지 않는다. 모델이 없으면 그 장은 올린다 |
+| 1 비포스터·불확실 | 같은 포스터 모델(`kakao-import-local`). **confident `poster`만** 정상 OCR/GPT. `uncertain`·`fail_open`만 있으면 이미지는 올리고 OCR 행은 **`similar_hold`(reason=`band_poster_uncertain`)** — GPT·이관 없음, 관리자 OCR hold에서 확인. 전부 `non_poster`면 raw만·OCR 없음. 작은 스티커는 모델 없이 `non_poster` |
 | 2 비슷한 포스터 | 거리 10 이하로 글을 버리지 않는다. 사진을 저장한다. 바이트가 같으면 기존 exact. 지문만 비슷하면 `similar_hold`. 전역 `IMAGE_SIMILAR_MODE`가 off여도 밴드만 검토로 보낸다 |
 
 로컬 수집은 비포스터만 업로드 전에 거른다. 서버 `ingest_parse`도 전부 비포스터일 때만 raw를 남기고 OCR을 만들지 않는다. 그 글은 `external_post_id`가 남아 다음 수집에서 중복으로 끝난다. 비포스터로 걸러진 캡션은 raw 본문에만 있다.
 
 코드: `kakao_import/poster_gate.py`, `frontend/lib/ingest/local/bandCollectGate.ts`, `POST /api/admin/ingest/local/similar`.
+
+### 포스터 게이트 경로 — `kakao-pc-collect` 가 아니다
+
+**헷갈리기 쉬운 두 폴더**
+
+| 폴더 | 역할 | 밴드 포스터 게이트 |
+|------|------|-------------------|
+| `kakao-pc-collect` | 카카오톡 PC 서랍·채팅 **수집** | **안 씀** |
+| `kakao-import-local` | 업로드 전 분류·similar·**poster 모델** (`poster_gate.py`) | **이걸 spawn** |
+
+밴드가 카카오톡 수집 프로세스에 원격으로 물어보지 않는다.  
+Node(`bandCollectGate.ts`)가 **같은 머신 디스크의** `kakao-import-local`에서 `python -m kakao_import.poster_gate --serve` 를 띄운다.
+
+**MSGU-SERVER 공유 실제 배치** (`\\MSGU-SERVER\NetworkShare_Sever_D\site_kdance\`):
+
+```text
+site_kdance/
+  frontend/              ← sns-import 실행 시 cwd
+  kakao-import-local/    ← poster_gate + .venv + models/ (게이트 대상)
+  kakao-pc-collect/      ← 카카오톡 수집만 (게이트 경로 아님)
+  sns-import-local/      ← CLI만. crawl 본체는 frontend 스크립트
+  backend/
+```
+
+`sns-import-local/bin/sns-import.js` 는 스크립트를 **`cwd = ../frontend`** 로 실행한다.  
+게이트가 찾는 기본 경로:
+
+1. `KAKAO_IMPORT_ROOT` (있으면)
+2. 없으면 **`process.cwd()/../kakao-import-local`**  
+   → sns 수집 시 cwd가 frontend 이므로  
+   → `site_kdance/kakao-import-local` (위 공유 트리와 **일치**)
+
+공유본 확인(2026-12): `poster_gate.py` · `.venv\Scripts\python.exe` · `models/`(active-model·clip joblib) 존재.  
+sns/frontend `.env`에 `KAKAO_IMPORT_ROOT` 키는 없어도, **형제 폴더만으로 경로가 맞다.**
+
+| 실행 | 언제 | cwd / 루트 |
+|------|------|------------|
+| 밴드 로컬 수집 | 업로드 직전 `filterBandImageBuffers` | **frontend** → sibling `kakao-import-local` |
+| 서버 `ingest_parse` | OCR 만들기 직전 `assessBandParseGate` | Next/파스가 도는 프로세스 cwd 기준 형제 탐색. frontend 옆이면 동일 트리 |
+
+경로·모델이 없으면 **fail-open** → 장 통과 → OCR.  
+학습·activate는 `kakao-import-local` 안에서 하고, `kakao-pc-collect`와는 별개다. 모델 파일이 이 공유 트리에 있어야 밴드 게이트가 그 버전을 쓴다(원격 sync 개념 아님).
+
+### 이 서버·이 PC에서 게이트가 도는지 확인
+
+1. **경로 (공유 기준)**  
+   - `...\site_kdance\kakao-import-local\src\kakao_import\poster_gate.py`  
+   - `...\site_kdance\kakao-import-local\.venv\Scripts\python.exe`  
+   - sns 실행 cwd가 `...\site_kdance\frontend` 인지 (`[sns-import] spawn` / 스크립트 cwd)  
+   - `kakao-pc-collect` 만 있고 `kakao-import-local` 이 없으면 게이트는 **절대** 안 돎
+2. **모델** — `kakao-import-local/models/` + active-model 이 load 되는지
+3. **로그**
+
+| 로그 | 의미 |
+|------|------|
+| `[band-gate] kakao-import 없음 — 포스터 판정 fail-open` | sibling/`KAKAO_IMPORT_ROOT` 실패. **미가동** |
+| `[band-gate] poster 프로세스 시작 python=… root=…` | spawn 성공. root가 `...\kakao-import-local` 인지 확인 |
+| `[band-gate] classify n=… statuses=…` | 장별 판정 |
+| `[band-gate] gate=non_poster keep=0 of=…` | 전부 비포스터 → 업로드/OCR 스킵 쪽 |
+| `[band-gate] gate=upload keep=…` | confident poster 장만 유지 → 정상 OCR |
+| `[band-gate] gate=poster_uncertain keep=…` | uncertain/fail_open만 → 이미지 업로드 후 parse 가 OCR hold |
+| `[ingest/parse] band gate poster_uncertain — OCR hold` | OCR 행 `similar_hold` + reason `band_poster_uncertain`, GPT 미호출 |
+| `[ingest/parse] band gate skip` | 서버 parse에서 OCR 미생성 |
+| statuses 전부 `fail_open` | 폴더는 있는데 모델/임베딩 실패 ≈ 무검증 |
+
+`kakao-import 없음` 이면 “카카오 판정 사용 중”이 아니다.  
+폴더는 있어도 `uncertain`/`fail_open`을 올리는 **정책**이면 현장 사진이 OCR에 들어갈 수 있다.
 
 ### 2026-11-04 정정 (코드 반영)
 

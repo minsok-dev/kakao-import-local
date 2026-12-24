@@ -2,6 +2,7 @@
 
 <!-- [변경사유]: 2026-08-18 — 수집 잡사진(일상 스냅)을 업로드에서 빼되 원본·매칭은 유지. 비용 없이 로컬 재학습 -->
 <!-- [변경사유]: 2026-11-01 — 확정 non_poster 만 같은 방 non_posters 로 옮긴다. 학습 dataset 복사본과는 별개 -->
+<!-- [변경사유]: 2026-12-25 — 같은 내용 복사본은 photos 에 남기지 않고, 수집도 non_posters 이름을 다시 넣지 않는다 -->
 
 | 항목 | 내용 |
 |------|------|
@@ -91,7 +92,8 @@ input/raw/photos/…  ·  input/raw/non_posters/…       구 레이아웃(_lega
 - DB: `photo_file.rel_path`, `poster_classify.rel_path`를 `방/non_posters/파일명`으로 바꾼다. 다음 prune이 없는 파일로 보고 행을 지우지 않게 한다.
 - 방 매칭: 경로의 `non_posters`도 `photos`와 같이 그 방 id로 본다. 구 레이아웃 `non_posters/파일`은 `_legacy`.
 - 스캔은 **`photos/`만** 돈다. `non_posters/`를 새 사진으로 다시 넣지 않는다.
-- 목적지에 같은 이름이 이미 있으면 옮기지 않고 로그를 남긴다.
+- 목적지에 같은 이름이 있고 **내용이 같으면** 원래 폴더의 복사본을 지운다. 내용이 다르면 덮어쓰지 않고 둘 다 남긴 뒤 로그를 남긴다.
+- 수집 복사는 `non_posters`에 같은 파일명이 있으면 `photos/`로 다시 넣지 않는다.
 - 나중에 포스터나 `uncertain`으로 바꾸면 파일을 `photos/`로 되돌린다.
 - 수집기(`kakao-pc-collect`)는 새 다운로드를 계속 `photos/`에 넣되, `non_posters`에 있는 파일명과 더 큰 스템은 **이미 받은 사진**으로 본다. 안 그러면 다음 수집이 같은 장을 `photos/`로 다시 받는다.
 

@@ -97,6 +97,85 @@ def test_dest_exists_does_not_overwrite(tmp_path: Path) -> None:
         assert (parked / name).read_bytes() == b"keep"
 
 
+def test_dest_exists_same_bytes_drops_photos_copy(tmp_path: Path) -> None:
+    # [변경사유]: dest 에 같은 내용이 있으면 photos 복사본을 남기지 않는다
+    root = tmp_path / "raw"
+    photos = root / "gangnam" / "photos"
+    parked = root / "gangnam" / "non_posters"
+    photos.mkdir(parents=True)
+    parked.mkdir()
+    name = "a.jpg"
+    (photos / name).write_bytes(b"same")
+    (parked / name).write_bytes(b"same")
+    rel = f"gangnam/photos/{name}"
+    db = tmp_path / "t.db"
+    init_schema(db)
+    with connect(db) as conn:
+        pid = _insert_photo(conn, rel, name, "aa" * 32)
+        moved = place_classified_photo(conn, root, pid, rel, "non_poster")
+        conn.commit()
+        assert moved == f"gangnam/non_posters/{name}"
+        assert not (photos / name).exists()
+        assert (parked / name).read_bytes() == b"same"
+        row = conn.execute("SELECT rel_path FROM photo_file WHERE id = ?", (pid,)).fetchone()
+        assert row["rel_path"] == moved
+
+
+def test_already_parked_drops_photos_leftover(tmp_path: Path) -> None:
+    # [변경사유]: 이미 non_posters 에 있는 행도 photos 에 남은 같은 복사본을 지운다
+    root = tmp_path / "raw"
+    photos = root / "gangnam" / "photos"
+    parked = root / "gangnam" / "non_posters"
+    photos.mkdir(parents=True)
+    parked.mkdir()
+    name = "a.jpg"
+    (photos / name).write_bytes(b"same")
+    (parked / name).write_bytes(b"same")
+    rel = f"gangnam/non_posters/{name}"
+    db = tmp_path / "t.db"
+    init_schema(db)
+    with connect(db) as conn:
+        pid = _insert_photo(conn, rel, name, "bb" * 32)
+        stayed = place_classified_photo(conn, root, pid, rel, "non_poster")
+        assert stayed == rel
+        assert not (photos / name).exists()
+        assert (parked / name).read_bytes() == b"same"
+
+
+def test_clash_same_bytes_drops_photos_copy(tmp_path: Path) -> None:
+    # [변경사유]: 재복사로 생긴 photos 행은 dest rel UNIQUE 때문에 경로를 못 바꿔도 복사본은 지운다
+    root = tmp_path / "raw"
+    photos = root / "gangnam" / "photos"
+    parked = root / "gangnam" / "non_posters"
+    photos.mkdir(parents=True)
+    parked.mkdir()
+    name = "a.jpg"
+    (photos / name).write_bytes(b"same")
+    (parked / name).write_bytes(b"same")
+    photos_rel = f"gangnam/photos/{name}"
+    parked_rel = f"gangnam/non_posters/{name}"
+    db = tmp_path / "t.db"
+    init_schema(db)
+    with connect(db) as conn:
+        parked_id = _insert_photo(conn, parked_rel, name, "cc" * 32)
+        leftover_id = _insert_photo(conn, photos_rel, name, "cc" * 32)
+        stayed = place_classified_photo(conn, root, leftover_id, photos_rel, "non_poster")
+        conn.commit()
+        assert stayed == photos_rel
+        assert not (photos / name).exists()
+        assert (parked / name).read_bytes() == b"same"
+        rows = {
+            int(r["id"]): r["rel_path"]
+            for r in conn.execute("SELECT id, rel_path FROM photo_file").fetchall()
+        }
+        assert rows[parked_id] == parked_rel
+        assert rows[leftover_id] == photos_rel
+        pruned = prune_missing_photo_files(conn, root)
+        assert pruned["pruned"] == 1
+        left = conn.execute("SELECT rel_path FROM photo_file").fetchall()
+        assert [r["rel_path"] for r in left] == [parked_rel]
+
+
 def test_legacy_non_poster_folder(tmp_path: Path) -> None:
     root = tmp_path / "raw"
     photos = root / "photos"

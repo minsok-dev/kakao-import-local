@@ -356,7 +356,8 @@ pip install -e ".[poster]"
 - [x] C0 pytest (torch 없이) 통과  
 - [x] C1 활성 후보 모델 1개 + 오제외·threshold가 json에 있음 (`poster-clip-v1`, 2026-08-18)  
 - [x] C2 dry-run 필터·similar skip 코드 반영. 당시에는 원본 폴더를 그대로 둠  
-- [x] 2026-11-01 확정 `non_poster`만 `non_posters/`로 이동 (`poster_place`). 포스터·`uncertain`은 `photos/`  
+- [x] 2026-11-01 확정 `non_poster`만 `non_posters/`로 이동 (`poster_place`). 포스터·`uncertain`은 `photos/`
+- [x] 2026-12-25 같은 내용의 `photos` 복사본은 지우고, 수집은 `non_posters` 이름을 다시 복사하지 않음  
 - [x] C3 human CLI (`poster-label`) · activate 게이트  
 - [ ] 운영 DB에 `poster-classify` 적용 후 dry-run 확인 (운영자 실행)  
 - [x] ESENCIA golden·기존 similar/upload 테스트 회귀 없음 (phase4 1건은 기존 실패)  

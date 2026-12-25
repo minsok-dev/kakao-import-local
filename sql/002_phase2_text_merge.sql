@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS text_merge_source (
   abs_time      TEXT,
   seq_in_source INTEGER NOT NULL DEFAULT 0
 );
+-- [변경사유]: prune 시 photo_id 조회가 풀스캔되지 않게 인덱스
+CREATE INDEX IF NOT EXISTS idx_text_merge_source_photo ON text_merge_source(photo_id);
 
 CREATE TABLE IF NOT EXISTS text_merge_conflict (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,

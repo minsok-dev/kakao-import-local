@@ -26,6 +26,8 @@ SCHEMA_SQL_LEDGER_FP = PROJECT_ROOT / "sql" / "007_ledger_fingerprint.sql"
 SCHEMA_SQL_UPLOAD_STATE = PROJECT_ROOT / "sql" / "008_upload_candidate_state.sql"
 # [변경사유]: 캡션 SQL 풀스캔 방지 — 기존 DB에도 인덱스
 SCHEMA_SQL_CAPTION_IDX = PROJECT_ROOT / "sql" / "011_caption_query_indexes.sql"
+# [변경사유]: prune DELETE text_merge_source WHERE photo_id 풀스캔 방지 — 기존 DB에도 인덱스
+SCHEMA_SQL_MERGE_SRC_IDX = PROJECT_ROOT / "sql" / "014_text_merge_source_photo_index.sql"
 # [변경사유]: retention cleanup — 의도적 디스크 삭제 표시
 SCHEMA_SQL_DISK_PURGED = PROJECT_ROOT / "sql" / "013_photo_file_disk_purged.sql"
 
@@ -172,6 +174,39 @@ def ensure_caption_query_indexes(conn: sqlite3.Connection) -> None:
     log.info("caption indexes ready")
 
 
+def ensure_text_merge_source_photo_index(conn: sqlite3.Connection) -> None:
+    """prune용 photo_id 인덱스. 이미 있으면 no-op. 운영 DB는 최초 1회 생성 비용만."""
+    row = conn.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'text_merge_source'
+        """
+    ).fetchone()
+    if not row:
+        return
+    have = conn.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'index' AND name = 'idx_text_merge_source_photo'
+        """
+    ).fetchone()
+    if have:
+        return
+    if not SCHEMA_SQL_MERGE_SRC_IDX.is_file():
+        log.warning(
+            "text_merge_source photo index sql missing path=%s",
+            SCHEMA_SQL_MERGE_SRC_IDX,
+        )
+        return
+    # [변경사유]: 기존 DB는 002를 다시 안 타므로 014 IF NOT EXISTS 로 생성
+    log.info(
+        "text_merge_source photo index creating sql=%s",
+        SCHEMA_SQL_MERGE_SRC_IDX.name,
+    )
+    conn.executescript(SCHEMA_SQL_MERGE_SRC_IDX.read_text(encoding="utf-8"))
+    log.info("text_merge_source photo index ready")
+
+
 def _apply_upload_candidate_schema(conn: sqlite3.Connection) -> None:
     """008: upload candidate state tables."""
     if not SCHEMA_SQL_UPLOAD_STATE.is_file():
@@ -214,6 +249,8 @@ def init_schema(db_path: Path, *, reset: bool = False) -> None:
         _apply_upload_candidate_schema(conn)
         # [변경사유]: 캡션 조회 인덱스 (기존 DB IF NOT EXISTS)
         ensure_caption_query_indexes(conn)
+        # [변경사유]: prune 조회 인덱스 (기존 DB IF NOT EXISTS)
+        ensure_text_merge_source_photo_index(conn)
         # [변경사유]: I3 — similar decided_by/at (similar 테이블이 있을 때만)
         from kakao_import.similar_detect import (
             _apply_similar_decision_audit_columns,
@@ -611,6 +648,8 @@ def prune_missing_photo_files(
     [변경사유]: disk_purged_at 있으면 의도적 cleanup — 행 유지
     """
     ensure_disk_purged_column_conn(conn)
+    # [변경사유]: 기존 DB는 cmd_run 이 init_schema 를 건너뛰므로 prune 직전에 인덱스 보장
+    ensure_text_merge_source_photo_index(conn)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(photo_file)").fetchall()}
     has_purged = "disk_purged_at" in cols
     if has_purged:
